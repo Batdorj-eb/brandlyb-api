@@ -38,6 +38,16 @@ function readPhone(value: unknown) {
   return phone;
 }
 
+function readBank(value: unknown) {
+  return requireText(value, "Банкны нэрийг оруулна уу", 40);
+}
+
+function readAccount(value: unknown) {
+  const account = text(value).replace(/[\s-]/g, "");
+  if (!/^\d{6,22}$/.test(account)) throw new HttpError(400, "Дансны дугаар 6–22 оронтой тоо байна");
+  return account;
+}
+
 export type RegisterInput = {
   storeName: string;
   ownerName: string;
@@ -45,6 +55,8 @@ export type RegisterInput = {
   email: string;
   password: string;
   about: string;
+  bankName: string;
+  accountNumber: string;
 };
 
 export function readRegister(body: unknown): RegisterInput {
@@ -58,6 +70,8 @@ export function readRegister(body: unknown): RegisterInput {
     email: readEmail(input.email),
     password,
     about: optionalText(input.about, 500),
+    bankName: readBank(input.bankName),
+    accountNumber: readAccount(input.accountNumber),
   };
 }
 
@@ -76,6 +90,8 @@ export function readStoreUpdate(body: unknown) {
     phone: readPhone(input.phone),
     about: optionalText(input.about, 500),
     image: readImage(input.image),
+    bankName: readBank(input.bankName),
+    accountNumber: readAccount(input.accountNumber),
   };
 }
 

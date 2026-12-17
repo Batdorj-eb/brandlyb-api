@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { asyncHandler } from "../../http/asyncHandler";
-import { requireAuth, requireRole } from "../../middleware/auth";
+import { requireAuth, requireRole, requireWrite } from "../../middleware/auth";
 import { getCatalog, overview, verifyProduct } from "../catalog/catalog.service";
 import {
   clearFeatured,
@@ -8,8 +8,12 @@ import {
   deleteLog,
   deleteProduct,
   deleteStore,
+  createSystemAdmin,
+  createCategory,
+  deleteCategory,
   deleteUser,
   listAuthentic,
+  listCategories,
   listBrands,
   listFeatured,
   listLogs,
@@ -19,16 +23,24 @@ import {
   readPage,
   setFeaturedWeek,
   updateBrand,
+  updateCategory,
   updateLog,
   updateProduct,
   updateStore,
   updateUser,
 } from "./admin.service";
-import { readBrandEdit, readFeaturedEdit, readLogEdit, readProductEdit, readStoreEdit, readUserEdit } from "./input";
+import { readAdminCreate, readBrandEdit, readCategoryWrite, readFeaturedEdit, readLogEdit, readProductEdit, readStoreEdit, readUserEdit } from "./input";
 
 export const adminRouter = Router();
 
 adminRouter.use(requireAuth, requireRole("system_admin"));
+adminRouter.use((req, res, next) => {
+  if (req.method === "GET" || req.method === "HEAD") {
+    next();
+    return;
+  }
+  requireWrite(req, res, next);
+});
 
 adminRouter.get(
   "/overview",
@@ -44,10 +56,24 @@ adminRouter.get(
   }),
 );
 
+function readUserRole(value: unknown) {
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (raw === "system_admin" || raw === "store_admin") return raw;
+  return undefined;
+}
+
 adminRouter.get(
   "/users",
   asyncHandler(async (req, res) => {
-    res.json(await listUsers(readPage(req.query.page)));
+    res.json(await listUsers(readPage(req.query.page), readUserRole(req.query.role)));
+  }),
+);
+
+adminRouter.post(
+  "/users",
+  asyncHandler(async (req, res) => {
+    await createSystemAdmin(req.auth!.id, readAdminCreate(req.body));
+    res.status(201).json({ ok: true });
   }),
 );
 
@@ -83,6 +109,37 @@ adminRouter.get(
   "/authentic",
   asyncHandler(async (req, res) => {
     res.json(await listAuthentic(readPage(req.query.page)));
+  }),
+);
+
+adminRouter.get(
+  "/categories",
+  asyncHandler(async (_req, res) => {
+    res.json(await listCategories());
+  }),
+);
+
+adminRouter.post(
+  "/categories",
+  asyncHandler(async (req, res) => {
+    await createCategory(req.auth!.id, readCategoryWrite(req.body));
+    res.status(201).json({ ok: true });
+  }),
+);
+
+adminRouter.patch(
+  "/categories/:id",
+  asyncHandler(async (req, res) => {
+    await updateCategory(req.auth!.id, String(req.params.id), readCategoryWrite(req.body));
+    res.status(204).send();
+  }),
+);
+
+adminRouter.delete(
+  "/categories/:id",
+  asyncHandler(async (req, res) => {
+    await deleteCategory(req.auth!.id, String(req.params.id));
+    res.status(204).send();
   }),
 );
 

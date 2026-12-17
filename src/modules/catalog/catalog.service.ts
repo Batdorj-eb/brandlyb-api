@@ -2,7 +2,7 @@ import type { PoolClient } from "pg";
 import { pool } from "../../db/pool";
 import { writeLog } from "../../db/logs";
 import { HttpError, notFound } from "../../http/errors";
-import { categories, storeColors } from "../../lib/categories";
+import { assertCategory, categoryNames, storeColors } from "../../lib/categories";
 import { formatPrice } from "../../lib/price";
 import { uniqueSlug } from "../../lib/slug";
 import { currentWeek } from "../../lib/week";
@@ -17,6 +17,8 @@ export type PublicStore = {
   email: string;
   about: string;
   image: string | null;
+  bankName: string;
+  accountNumber: string;
 };
 
 export type PublicBrand = {
@@ -49,6 +51,8 @@ type StoreRow = {
   email: string;
   about: string;
   image: string | null;
+  bank_name: string;
+  account_number: string;
 };
 
 function mapStore(row: StoreRow): PublicStore {
@@ -62,14 +66,17 @@ function mapStore(row: StoreRow): PublicStore {
     email: row.email,
     about: row.about,
     image: row.image,
+    bankName: row.bank_name,
+    accountNumber: row.account_number,
   };
 }
+
+const storeColumns = "id, slug, name, mark, color, owner_name, phone, email, about, image, bank_name, account_number";
 
 export async function getCatalog() {
   const [stores, brands, products] = await Promise.all([
     pool.query<StoreRow>(
-      `SELECT id, slug, name, mark, color, owner_name, phone, email, about, image
-       FROM stores ORDER BY created_at ASC`,
+      `SELECT ${storeColumns} FROM stores ORDER BY created_at ASC`,
     ),
     pool.query<{ slug: string; name: string; featured_week: string | null; image: string | null }>(
       "SELECT slug, name, featured_week, image FROM brands ORDER BY name ASC",
@@ -96,7 +103,7 @@ export async function getCatalog() {
 
   return {
     currentWeek: currentWeek(),
-    categories,
+    categories: await categoryNames(),
     stores: stores.rows.map(mapStore),
     brands: brands.rows.map((row) => ({
       slug: row.slug,
@@ -120,8 +127,7 @@ export async function getCatalog() {
 
 export async function storeForUser(userId: string) {
   const result = await pool.query<StoreRow>(
-    `SELECT id, slug, name, mark, color, owner_name, phone, email, about, image
-     FROM stores WHERE owner_user_id = $1`,
+    `SELECT ${storeColumns} FROM stores WHERE owner_user_id = $1`,
     [userId],
   );
   const row = result.rows[0];
@@ -131,7 +137,15 @@ export async function storeForUser(userId: string) {
 
 export async function updateStore(
   userId: string,
-  input: { name: string; ownerName: string; phone: string; about: string; image: string | null },
+  input: {
+    name: string;
+    ownerName: string;
+    phone: string;
+    about: string;
+    image: string | null;
+    bankName: string;
+    accountNumber: string;
+  },
 ) {
   const store = await storeForUser(userId);
   const about = input.about.trim() || `${input.name.trim()} дэлгүүр Brand Lyb дээр бараагаа зардаг.`;
@@ -142,9 +156,9 @@ export async function updateStore(
     await client.query("BEGIN");
     await client.query(
       `UPDATE stores
-       SET name = $2, mark = $3, owner_name = $4, phone = $5, about = $6, image = $7
+       SET name = $2, mark = $3, owner_name = $4, phone = $5, about = $6, image = $7, bank_name = $8, account_number = $9
        WHERE id = $1`,
-      [store.id, input.name.trim(), mark, input.ownerName.trim(), phone, about, input.image],
+      [store.id, input.name.trim(), mark, input.ownerName.trim(), phone, about, input.image, input.bankName, input.accountNumber],
     );
     await writeLog(
       {
@@ -179,7 +193,7 @@ type NewProduct = {
 };
 
 export async function createProduct(userId: string, input: NewProduct) {
-  if (!categories.includes(input.category)) throw new HttpError(400, "Ангилал буруу байна");
+  await assertCategory(input.category);
   const price = formatPrice(input.price);
   if (!price) throw new HttpError(400, "Үнэ оруулна уу");
   const store = await storeForUser(userId);

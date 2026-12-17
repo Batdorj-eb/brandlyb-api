@@ -4,7 +4,7 @@ import { Router } from "express";
 import multer from "multer";
 import { asyncHandler } from "../../http/asyncHandler";
 import { HttpError } from "../../http/errors";
-import { requireAuth } from "../../middleware/auth";
+import { requireAuth, requireWrite } from "../../middleware/auth";
 
 const dir = path.join(process.cwd(), "uploads", "files");
 mkdirSync(dir, { recursive: true });
@@ -34,6 +34,7 @@ export const uploadsRouter = Router();
 uploadsRouter.post(
   "/",
   requireAuth,
+  requireWrite,
   (req, res, next) => {
     upload.single("file")(req, res, (error) => {
       if (error) {

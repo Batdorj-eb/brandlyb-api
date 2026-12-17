@@ -8,8 +8,8 @@ import type { AuthUser } from "../../types/auth";
 import { nextStoreColor, storeForUser } from "../catalog/catalog.service";
 import type { RegisterInput } from "./input";
 
-function publicUser(row: { id: string; email: string; name: string; role: AuthUser["role"] }): AuthUser {
-  return { id: row.id, email: row.email, name: row.name, role: row.role };
+function publicUser(row: { id: string; email: string; name: string; role: AuthUser["role"]; access: AuthUser["access"] }): AuthUser {
+  return { id: row.id, email: row.email, name: row.name, role: row.role, access: row.access };
 }
 
 async function sessionFor(user: AuthUser) {
@@ -40,8 +40,8 @@ export async function registerStore(input: RegisterInput) {
       [userId, email, passwordHash, input.ownerName.trim()],
     );
     await client.query(
-      `INSERT INTO stores (id, slug, name, mark, color, owner_name, phone, email, about, owner_user_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      `INSERT INTO stores (id, slug, name, mark, color, owner_name, phone, email, about, owner_user_id, bank_name, account_number)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
       [
         storeId,
         slug,
@@ -53,6 +53,8 @@ export async function registerStore(input: RegisterInput) {
         email,
         about,
         userId,
+        input.bankName,
+        input.accountNumber,
       ],
     );
     await writeLog(
@@ -73,16 +75,20 @@ export async function registerStore(input: RegisterInput) {
     client.release();
   }
 
-  const user: AuthUser = { id: userId, email, name: input.ownerName.trim(), role: "store_admin" };
+  const user: AuthUser = { id: userId, email, name: input.ownerName.trim(), role: "store_admin", access: "full" };
   return sessionFor(user);
 }
 
 export async function login(emailRaw: string, password: string) {
   const email = emailRaw.trim().toLowerCase();
-  const result = await pool.query<{ id: string; email: string; name: string; role: AuthUser["role"]; password_hash: string }>(
-    "SELECT id, email, name, role, password_hash FROM users WHERE email = $1",
-    [email],
-  );
+  const result = await pool.query<{
+    id: string;
+    email: string;
+    name: string;
+    role: AuthUser["role"];
+    access: AuthUser["access"];
+    password_hash: string;
+  }>("SELECT id, email, name, role, access, password_hash FROM users WHERE email = $1", [email]);
   const row = result.rows[0];
   if (!row || !(await bcrypt.compare(password, row.password_hash))) {
     throw new HttpError(401, "И-мэйл эсвэл нууц үг буруу");

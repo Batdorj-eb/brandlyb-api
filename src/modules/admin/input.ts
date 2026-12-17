@@ -62,11 +62,42 @@ export function readStoreEdit(body: unknown) {
   };
 }
 
+function readAccess(value: unknown): "full" | "readonly" {
+  if (value === "full" || value === "readonly") return value;
+  throw new HttpError(400, "Зэрэглэл буруу байна");
+}
+
+export function readAdminCreate(body: unknown) {
+  const input = record(body);
+  const password = typeof input.password === "string" ? input.password : "";
+  if (password.length < 6 || password.length > 72) throw new HttpError(400, "Нууц үг хамгийн багадаа 6 тэмдэгт");
+  return {
+    name: requireText(input.name, "Нэр оруулна уу", 80),
+    email: readEmail(input.email),
+    password,
+    access: readAccess(input.access),
+  };
+}
+
+function readParentId(value: unknown) {
+  if (value === null || value === undefined || value === "") return null;
+  return requireText(value, "Эцэг ангилал буруу байна", 80);
+}
+
+export function readCategoryWrite(body: unknown) {
+  const input = record(body);
+  return {
+    name: requireText(input.name, "Ангиллын нэрийг оруулна уу", 80),
+    parentId: readParentId(input.parentId),
+  };
+}
+
 export function readUserEdit(body: unknown) {
   const input = record(body);
   return {
     name: requireText(input.name, "Нэр оруулна уу", 80),
     email: readEmail(input.email),
+    access: input.access === undefined ? undefined : readAccess(input.access),
   };
 }
 

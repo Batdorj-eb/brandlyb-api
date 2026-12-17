@@ -1,8 +1,9 @@
+import bcrypt from "bcryptjs";
 import type { PoolClient } from "pg";
 import { pool } from "../../db/pool";
 import { writeLog } from "../../db/logs";
 import { HttpError, notFound } from "../../http/errors";
-import { categories } from "../../lib/categories";
+import { assertCategory, categoryTreeSql } from "../../lib/categories";
 import { formatPrice } from "../../lib/price";
 import { uniqueSlug } from "../../lib/slug";
 
@@ -57,23 +58,30 @@ export function listStores(page: number) {
   );
 }
 
-export function listUsers(page: number) {
+export function listUsers(page: number, role?: "system_admin" | "store_admin") {
+  const params = role ? [role] : [];
+  const where = role ? "WHERE role = $1" : "";
+  const limit = role ? "$2" : "$1";
+  const offset = role ? "$3" : "$2";
   return paged(
-    "SELECT count(*)::text AS count FROM users",
-    `SELECT u.id, u.name, u.email, u.role, u.created_at, s.name AS store_name
+    `SELECT count(*)::text AS count FROM users ${where}`,
+    `SELECT u.id, u.name, u.email, u.role, u.access, u.created_at, s.name AS store_name
      FROM users u
      LEFT JOIN stores s ON s.owner_user_id = u.id
+     ${role ? "WHERE u.role = $1" : ""}
      ORDER BY u.created_at DESC
-     LIMIT $1 OFFSET $2`,
+     LIMIT ${limit} OFFSET ${offset}`,
     page,
     (row) => ({
       id: row.id,
       name: row.name,
       email: row.email,
       role: row.role,
+      access: row.access,
       storeName: row.store_name,
       createdAt: row.created_at.toISOString(),
     }),
+    params,
   );
 }
 
@@ -177,6 +185,16 @@ export function listLogs(page: number) {
   );
 }
 
+async function assertFullAdminRemains(client: PoolClient, excludingId: string) {
+  const count = await client.query<{ count: string }>(
+    "SELECT count(*)::text AS count FROM users WHERE role = 'system_admin' AND access = 'full' AND id <> $1",
+    [excludingId],
+  );
+  if (Number(count.rows[0]?.count ?? 0) < 1) {
+    throw new HttpError(400, "Сүүлийн бүтэн эрхийн админыг хасаж болохгүй");
+  }
+}
+
 async function withTx(work: (client: PoolClient) => Promise<void>) {
   const client = await pool.connect();
   try {
@@ -261,12 +279,49 @@ export async function deleteStore(actorId: string, id: string) {
   });
 }
 
-export async function updateUser(actorId: string, id: string, input: { name: string; email: string }) {
+export async function createSystemAdmin(
+  actorId: string,
+  input: { name: string; email: string; password: string; access: "full" | "readonly" },
+) {
+  const existing = await pool.query("SELECT 1 FROM users WHERE email = $1", [input.email]);
+  if (existing.rowCount) throw new HttpError(409, "Энэ и-мэйл бүртгэлтэй байна");
+  const id = crypto.randomUUID();
+  const passwordHash = await bcrypt.hash(input.password, 10);
+  await withTx(async (client) => {
+    await client.query(
+      `INSERT INTO users (id, email, password_hash, name, role, access)
+       VALUES ($1, $2, $3, $4, 'system_admin', $5)`,
+      [id, input.email, passwordHash, input.name, input.access],
+    );
+    await writeLog(
+      {
+        actorUserId: actorId,
+        action: "user.create",
+        entityType: "user",
+        entityId: id,
+        detail: `${input.name} системийн админ үүслээ (${input.access === "full" ? "бүтэн эрх" : "зөвхөн унших"})`,
+      },
+      client,
+    );
+  });
+}
+
+export async function updateUser(
+  actorId: string,
+  id: string,
+  input: { name: string; email: string; access?: "full" | "readonly" },
+) {
   const name = input.name.trim();
   await withTx(async (client) => {
-    const found = await client.query("SELECT id FROM users WHERE id = $1", [id]);
-    if (!found.rows[0]) throw notFound("Хэрэглэгч олдсонгүй");
-    await client.query("UPDATE users SET name = $2, email = $3 WHERE id = $1", [id, name, input.email]);
+    const found = await client.query<{ role: string; access: string }>("SELECT role, access FROM users WHERE id = $1", [id]);
+    const current = found.rows[0];
+    if (!current) throw notFound("Хэрэглэгч олдсонгүй");
+    if (input.access && current.role === "system_admin" && input.access !== current.access) {
+      if (current.access === "full" && input.access === "readonly") await assertFullAdminRemains(client, id);
+      await client.query("UPDATE users SET name = $2, email = $3, access = $4 WHERE id = $1", [id, name, input.email, input.access]);
+    } else {
+      await client.query("UPDATE users SET name = $2, email = $3 WHERE id = $1", [id, name, input.email]);
+    }
     await client.query("UPDATE stores SET owner_name = $2, email = $3 WHERE owner_user_id = $1", [id, name, input.email]);
     await writeLog(
       {
@@ -284,15 +339,13 @@ export async function updateUser(actorId: string, id: string, input: { name: str
 export async function deleteUser(actorId: string, id: string) {
   if (actorId === id) throw new HttpError(400, "Өөрийгөө устгаж болохгүй");
   await withTx(async (client) => {
-    const found = await client.query<{ name: string; role: string }>("SELECT name, role FROM users WHERE id = $1", [id]);
+    const found = await client.query<{ name: string; role: string; access: string }>(
+      "SELECT name, role, access FROM users WHERE id = $1",
+      [id],
+    );
     const user = found.rows[0];
     if (!user) throw notFound("Хэрэглэгч олдсонгүй");
-    if (user.role === "system_admin") {
-      const count = await client.query<{ count: string }>(
-        "SELECT count(*)::text AS count FROM users WHERE role = 'system_admin'",
-      );
-      if (Number(count.rows[0]?.count ?? 0) <= 1) throw new HttpError(400, "Сүүлийн системийн админыг устгаж болохгүй");
-    }
+    if (user.role === "system_admin" && user.access === "full") await assertFullAdminRemains(client, id);
     const store = await client.query<{ id: string }>("SELECT id FROM stores WHERE owner_user_id = $1", [id]);
     if (store.rows[0]) {
       await client.query("DELETE FROM products WHERE store_id = $1", [store.rows[0].id]);
@@ -326,7 +379,7 @@ export async function updateProduct(
     image: string | null;
   },
 ) {
-  if (!categories.includes(input.category)) throw new HttpError(400, "Ангилал буруу байна");
+  await assertCategory(input.category);
   const price = formatPrice(input.price);
   if (!price) throw new HttpError(400, "Үнэ оруулна уу");
   const name = input.name.trim();
@@ -484,6 +537,187 @@ export async function updateLog(actorId: string, id: string, detail: string) {
       client,
     );
   });
+}
+
+const maxCategoryDepth = 4;
+
+type CategoryRow = {
+  id: string;
+  name: string;
+  parent_id: string | null;
+  depth: number;
+  product_count: string;
+};
+
+export async function listCategories() {
+  const result = await pool.query<CategoryRow>(
+    `${categoryTreeSql}
+     SELECT tree.id, tree.name, tree.parent_id, tree.depth,
+            (SELECT count(*)::text FROM products WHERE category = tree.name) AS product_count
+     FROM tree
+     ORDER BY tree.ord`,
+  );
+  return {
+    items: result.rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      parentId: row.parent_id,
+      depth: row.depth,
+      productCount: Number(row.product_count),
+    })),
+  };
+}
+
+export async function createCategory(actorId: string, input: { name: string; parentId: string | null }) {
+  const name = input.name.trim();
+  await withTx(async (client) => {
+    await assertParentFits(client, input.parentId, 0);
+    const sort = await nextSort(client, input.parentId);
+    const id = crypto.randomUUID();
+    try {
+      await client.query(
+        "INSERT INTO categories (id, name, parent_id, sort_order) VALUES ($1, $2, $3, $4)",
+        [id, name, input.parentId, sort],
+      );
+    } catch (error) {
+      if (isUniqueViolation(error)) throw new HttpError(409, "Энэ ангилал байна");
+      throw error;
+    }
+    await writeLog(
+      {
+        actorUserId: actorId,
+        action: "category.create",
+        entityType: "category",
+        entityId: id,
+        detail: `«${name}» ангилал нэмлээ`,
+      },
+      client,
+    );
+  });
+}
+
+export async function updateCategory(
+  actorId: string,
+  id: string,
+  input: { name: string; parentId: string | null },
+) {
+  const name = input.name.trim();
+  await withTx(async (client) => {
+    const found = await client.query<{ name: string }>("SELECT name FROM categories WHERE id = $1", [id]);
+    const current = found.rows[0];
+    if (!current) throw notFound("Ангилал олдсонгүй");
+    if (input.parentId === id) throw new HttpError(400, "Ангиллыг өөртөө хамааруулж болохгүй");
+    const descendants = await descendantIds(client, id);
+    if (input.parentId && descendants.has(input.parentId)) {
+      throw new HttpError(400, "Ангиллыг өөрийн дэд ангилал дотор оруулж болохгүй");
+    }
+    const height = await subtreeHeight(client, id);
+    await assertParentFits(client, input.parentId, height);
+    try {
+      await client.query("UPDATE categories SET name = $2, parent_id = $3 WHERE id = $1", [id, name, input.parentId]);
+    } catch (error) {
+      if (isUniqueViolation(error)) throw new HttpError(409, "Энэ ангилал байна");
+      throw error;
+    }
+    if (current.name !== name) {
+      await client.query("UPDATE products SET category = $2 WHERE category = $1", [current.name, name]);
+    }
+    await writeLog(
+      {
+        actorUserId: actorId,
+        action: "category.update",
+        entityType: "category",
+        entityId: id,
+        detail: `«${name}» ангиллыг шинэчиллээ`,
+      },
+      client,
+    );
+  });
+}
+
+export async function deleteCategory(actorId: string, id: string) {
+  await withTx(async (client) => {
+    const found = await client.query<{ name: string }>("SELECT name FROM categories WHERE id = $1", [id]);
+    const current = found.rows[0];
+    if (!current) throw notFound("Ангилал олдсонгүй");
+    const children = await client.query("SELECT 1 FROM categories WHERE parent_id = $1 LIMIT 1", [id]);
+    if (children.rowCount) throw new HttpError(400, "Эхлээд дэд ангиллыг устгана уу");
+    const products = await client.query("SELECT 1 FROM products WHERE category = $1 LIMIT 1", [current.name]);
+    if (products.rowCount) throw new HttpError(400, "Энэ ангилалд бараа байна");
+    await client.query("DELETE FROM categories WHERE id = $1", [id]);
+    await writeLog(
+      {
+        actorUserId: actorId,
+        action: "category.delete",
+        entityType: "category",
+        entityId: id,
+        detail: `«${current.name}» ангиллыг устгалаа`,
+      },
+      client,
+    );
+  });
+}
+
+async function assertParentFits(client: PoolClient, parentId: string | null, extraDepth: number) {
+  if (!parentId) {
+    if (extraDepth > maxCategoryDepth) throw new HttpError(400, "Ангилал хэт гүн байна");
+    return;
+  }
+  const parent = await client.query("SELECT id FROM categories WHERE id = $1", [parentId]);
+  if (!parent.rowCount) throw new HttpError(400, "Эцэг ангилал олдсонгүй");
+  const depth = await nodeDepth(client, parentId);
+  if (depth + 1 + extraDepth > maxCategoryDepth) throw new HttpError(400, "Ангилал хэт гүн байна");
+}
+
+async function nodeDepth(client: PoolClient, id: string) {
+  const result = await client.query<{ depth: number }>(
+    `WITH RECURSIVE up AS (
+       SELECT id, parent_id FROM categories WHERE id = $1
+       UNION ALL
+       SELECT c.id, c.parent_id FROM categories c JOIN up ON c.id = up.parent_id
+     )
+     SELECT (count(*) - 1)::int AS depth FROM up`,
+    [id],
+  );
+  return Number(result.rows[0]?.depth ?? 0);
+}
+
+async function subtreeHeight(client: PoolClient, id: string) {
+  const result = await client.query<{ height: number }>(
+    `WITH RECURSIVE down AS (
+       SELECT id, 0 AS height FROM categories WHERE id = $1
+       UNION ALL
+       SELECT c.id, down.height + 1 FROM categories c JOIN down ON c.parent_id = down.id
+     )
+     SELECT max(height)::int AS height FROM down`,
+    [id],
+  );
+  return Number(result.rows[0]?.height ?? 0);
+}
+
+async function descendantIds(client: PoolClient, id: string) {
+  const result = await client.query<{ id: string }>(
+    `WITH RECURSIVE down AS (
+       SELECT id FROM categories WHERE parent_id = $1
+       UNION ALL
+       SELECT c.id FROM categories c JOIN down ON c.parent_id = down.id
+     )
+     SELECT id FROM down`,
+    [id],
+  );
+  return new Set(result.rows.map((row) => row.id));
+}
+
+async function nextSort(client: PoolClient, parentId: string | null) {
+  const result = await client.query<{ sort: number }>(
+    "SELECT COALESCE(MAX(sort_order), 0)::int + 1 AS sort FROM categories WHERE parent_id IS NOT DISTINCT FROM $1",
+    [parentId],
+  );
+  return Number(result.rows[0]?.sort ?? 1);
+}
+
+function isUniqueViolation(error: unknown) {
+  return typeof error === "object" && error !== null && "code" in error && (error as { code: string }).code === "23505";
 }
 
 export async function deleteLog(actorId: string, id: string) {
