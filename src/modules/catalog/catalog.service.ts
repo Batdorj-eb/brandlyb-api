@@ -5,7 +5,7 @@ import { HttpError, notFound } from "../../http/errors";
 import { assertCategory, categoryNames, storeColors } from "../../lib/categories";
 import { formatPrice } from "../../lib/price";
 import { uniqueSlug } from "../../lib/slug";
-import { currentWeek } from "../../lib/week";
+import { todayISO } from "../../lib/week";
 
 export type PublicStore = {
   slug: string;
@@ -19,12 +19,15 @@ export type PublicStore = {
   image: string | null;
   bankName: string;
   accountNumber: string;
+  featuredFrom: string | null;
+  featuredUntil: string | null;
 };
 
 export type PublicBrand = {
   slug: string;
   name: string;
-  featuredWeek: string | null;
+  featuredFrom: string | null;
+  featuredUntil: string | null;
   image: string | null;
 };
 
@@ -38,6 +41,8 @@ export type PublicProduct = {
   description: string;
   verified: boolean;
   image: string | null;
+  featuredFrom: string | null;
+  featuredUntil: string | null;
 };
 
 type StoreRow = {
@@ -53,6 +58,8 @@ type StoreRow = {
   image: string | null;
   bank_name: string;
   account_number: string;
+  featured_from?: string | null;
+  featured_until?: string | null;
 };
 
 function mapStore(row: StoreRow): PublicStore {
@@ -68,6 +75,8 @@ function mapStore(row: StoreRow): PublicStore {
     image: row.image,
     bankName: row.bank_name,
     accountNumber: row.account_number,
+    featuredFrom: row.featured_from ?? null,
+    featuredUntil: row.featured_until ?? null,
   };
 }
 
@@ -76,10 +85,20 @@ const storeColumns = "id, slug, name, mark, color, owner_name, phone, email, abo
 export async function getCatalog() {
   const [stores, brands, products] = await Promise.all([
     pool.query<StoreRow>(
-      `SELECT ${storeColumns} FROM stores ORDER BY created_at ASC`,
+      `SELECT stores.*,
+              to_char(f.featured_from, 'YYYY-MM-DD') AS featured_from,
+              to_char(f.featured_until, 'YYYY-MM-DD') AS featured_until
+       FROM stores
+       LEFT JOIN featured f ON f.kind = 'store' AND f.target_id = stores.id
+       ORDER BY stores.created_at ASC`,
     ),
-    pool.query<{ slug: string; name: string; featured_week: string | null; image: string | null }>(
-      "SELECT slug, name, featured_week, image FROM brands ORDER BY name ASC",
+    pool.query<{ slug: string; name: string; featured_from: string | null; featured_until: string | null; image: string | null }>(
+      `SELECT b.slug, b.name, b.image,
+              to_char(f.featured_from, 'YYYY-MM-DD') AS featured_from,
+              to_char(f.featured_until, 'YYYY-MM-DD') AS featured_until
+       FROM brands b
+       LEFT JOIN featured f ON f.kind = 'brand' AND f.target_id = b.id
+       ORDER BY b.name ASC`,
     ),
     pool.query<{
       id: string;
@@ -91,24 +110,30 @@ export async function getCatalog() {
       description: string;
       verified: boolean;
       image: string | null;
+      featured_from: string | null;
+      featured_until: string | null;
     }>(
       `SELECT p.id, p.name, p.price, s.slug AS store_slug, b.slug AS brand_slug,
-              p.category, p.description, p.verified, p.image
+              p.category, p.description, p.verified, p.image,
+              to_char(f.featured_from, 'YYYY-MM-DD') AS featured_from,
+              to_char(f.featured_until, 'YYYY-MM-DD') AS featured_until
        FROM products p
        JOIN stores s ON s.id = p.store_id
        JOIN brands b ON b.id = p.brand_id
+       LEFT JOIN featured f ON f.kind = 'product' AND f.target_id = p.id
        ORDER BY p.created_at DESC`,
     ),
   ]);
 
   return {
-    currentWeek: currentWeek(),
+    today: todayISO(),
     categories: await categoryNames(),
     stores: stores.rows.map(mapStore),
     brands: brands.rows.map((row) => ({
       slug: row.slug,
       name: row.name,
-      featuredWeek: row.featured_week,
+      featuredFrom: row.featured_from,
+      featuredUntil: row.featured_until,
       image: row.image,
     })),
     products: products.rows.map((row) => ({
@@ -121,6 +146,8 @@ export async function getCatalog() {
       description: row.description,
       verified: row.verified,
       image: row.image,
+      featuredFrom: row.featured_from,
+      featuredUntil: row.featured_until,
     })),
   };
 }
@@ -187,7 +214,6 @@ type NewProduct = {
   description: string;
   brandSlug: string;
   newBrandName: string;
-  featureThisWeek: boolean;
   image: string | null;
   newBrandImage: string | null;
 };
@@ -197,11 +223,10 @@ export async function createProduct(userId: string, input: NewProduct) {
   const price = formatPrice(input.price);
   if (!price) throw new HttpError(400, "Үнэ оруулна уу");
   const store = await storeForUser(userId);
-  const week = currentWeek();
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const brand = await resolveBrand(client, userId, input, week);
+    const brand = await resolveBrand(client, userId, input);
     const id = crypto.randomUUID();
     await client.query(
       `INSERT INTO products (id, name, price, store_id, brand_id, category, description, verified, image)
@@ -229,6 +254,8 @@ export async function createProduct(userId: string, input: NewProduct) {
       description: input.description.trim(),
       verified: false,
       image: input.image,
+      featuredFrom: null,
+      featuredUntil: null,
     } satisfies PublicProduct;
   } catch (error) {
     await client.query("ROLLBACK");
@@ -238,16 +265,15 @@ export async function createProduct(userId: string, input: NewProduct) {
   }
 }
 
-async function resolveBrand(client: PoolClient, userId: string, input: NewProduct, week: string) {
+async function resolveBrand(client: PoolClient, userId: string, input: NewProduct) {
   const newName = input.newBrandName.trim();
   if (newName) {
     const taken = await client.query<{ slug: string }>("SELECT slug FROM brands");
     const slug = uniqueSlug(newName, taken.rows.map((row) => row.slug));
     const id = crypto.randomUUID();
-    const featured = input.featureThisWeek ? week : null;
     await client.query(
-      "INSERT INTO brands (id, slug, name, featured_week, image) VALUES ($1, $2, $3, $4, $5)",
-      [id, slug, newName, featured, input.newBrandImage],
+      "INSERT INTO brands (id, slug, name, image) VALUES ($1, $2, $3, $4)",
+      [id, slug, newName, input.newBrandImage],
     );
     await writeLog(
       {
@@ -259,40 +285,15 @@ async function resolveBrand(client: PoolClient, userId: string, input: NewProduc
       },
       client,
     );
-    if (featured) {
-      await writeLog(
-        {
-          actorUserId: userId,
-          action: "brand.feature",
-          entityType: "brand",
-          entityId: id,
-          detail: `${newName} брэндийг ${featured} долоо хоногт нүүрэнд онцлов`,
-        },
-        client,
-      );
-    }
     return { id, slug, name: newName };
   }
 
-  const existing = await client.query<{ id: string; slug: string; name: string; featured_week: string | null }>(
-    "SELECT id, slug, name, featured_week FROM brands WHERE slug = $1",
+  const existing = await client.query<{ id: string; slug: string; name: string }>(
+    "SELECT id, slug, name FROM brands WHERE slug = $1",
     [input.brandSlug],
   );
   const brand = existing.rows[0];
   if (!brand) throw new HttpError(400, "Брэнд сонгоно уу");
-  if (input.featureThisWeek && brand.featured_week !== week) {
-    await client.query("UPDATE brands SET featured_week = $2 WHERE id = $1", [brand.id, week]);
-    await writeLog(
-      {
-        actorUserId: userId,
-        action: "brand.feature",
-        entityType: "brand",
-        entityId: brand.id,
-        detail: `${brand.name} брэндийг ${week} долоо хоногт нүүрэнд онцлов`,
-      },
-      client,
-    );
-  }
   return brand;
 }
 

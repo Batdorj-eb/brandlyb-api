@@ -4,6 +4,7 @@ import { requireAuth, requireRole, requireWrite } from "../../middleware/auth";
 import { getCatalog, overview, verifyProduct } from "../catalog/catalog.service";
 import {
   clearFeatured,
+  createFeatured,
   deleteBrand,
   deleteLog,
   deleteProduct,
@@ -16,20 +17,23 @@ import {
   listCategories,
   listBrands,
   listFeatured,
+  listFeaturedOptions,
   listLogs,
   listProducts,
   listStores,
   listUsers,
   readPage,
-  setFeaturedWeek,
   updateBrand,
+  updateFeatured,
   updateCategory,
   updateLog,
   updateProduct,
   updateStore,
   updateUser,
 } from "./admin.service";
-import { readAdminCreate, readBrandEdit, readCategoryWrite, readFeaturedEdit, readLogEdit, readProductEdit, readStoreEdit, readUserEdit } from "./input";
+import { getHomePromo, updateHomePromo } from "../home/home.service";
+import { readHomePromo } from "../home/input";
+import { readAdminCreate, readBrandEdit, readCategoryWrite, readFeaturedKind, readFeaturedWrite, readLogEdit, readProductEdit, readStoreEdit, readUserEdit } from "./input";
 
 export const adminRouter = Router();
 
@@ -41,6 +45,20 @@ adminRouter.use((req, res, next) => {
   }
   requireWrite(req, res, next);
 });
+
+adminRouter.get(
+  "/home",
+  asyncHandler(async (_req, res) => {
+    res.json(await getHomePromo());
+  }),
+);
+
+adminRouter.patch(
+  "/home",
+  asyncHandler(async (req, res) => {
+    res.json(await updateHomePromo(req.auth!.id, readHomePromo(req.body)));
+  }),
+);
 
 adminRouter.get(
   "/overview",
@@ -92,9 +110,25 @@ adminRouter.get(
 );
 
 adminRouter.get(
+  "/featured/options",
+  asyncHandler(async (req, res) => {
+    const query = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 80) : "";
+    res.json(await listFeaturedOptions(readFeaturedKind(req.query.kind), query));
+  }),
+);
+
+adminRouter.get(
   "/featured",
   asyncHandler(async (req, res) => {
     res.json(await listFeatured(readPage(req.query.page)));
+  }),
+);
+
+adminRouter.post(
+  "/featured",
+  asyncHandler(async (req, res) => {
+    await createFeatured(req.auth!.id, readFeaturedWrite(req.body));
+    res.status(201).json({ ok: true });
   }),
 );
 
@@ -225,8 +259,7 @@ adminRouter.delete(
 adminRouter.patch(
   "/featured/:id",
   asyncHandler(async (req, res) => {
-    const input = readFeaturedEdit(req.body);
-    await setFeaturedWeek(req.auth!.id, String(req.params.id), input.featuredWeek);
+    await updateFeatured(req.auth!.id, String(req.params.id), readFeaturedWrite(req.body));
     res.status(204).send();
   }),
 );

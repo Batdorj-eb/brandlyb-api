@@ -5,6 +5,7 @@ import { writeLog } from "../../db/logs";
 import { HttpError, notFound } from "../../http/errors";
 import { assertCategory, categoryTreeSql } from "../../lib/categories";
 import { formatPrice } from "../../lib/price";
+import { deleteFeaturedFor, saveFeaturedRange, type FeatureKind } from "../../lib/featured";
 import { uniqueSlug } from "../../lib/slug";
 
 const pageSize = 10;
@@ -128,40 +129,93 @@ export function listAuthentic(page: number) {
 export function listBrands(page: number) {
   return paged(
     "SELECT count(*)::text AS count FROM brands",
-    `SELECT id, slug, name, featured_week, image, created_at
-     FROM brands
-     ORDER BY name ASC
+    `SELECT b.id, b.slug, b.name, b.image, b.created_at,
+            to_char(f.featured_from, 'YYYY-MM-DD') AS featured_from,
+            to_char(f.featured_until, 'YYYY-MM-DD') AS featured_until,
+            COALESCE((
+              SELECT string_agg(DISTINCT s.name, ', ' ORDER BY s.name)
+              FROM products p
+              JOIN stores s ON s.id = p.store_id
+              WHERE p.brand_id = b.id
+            ), '') AS store_names
+     FROM brands b
+     LEFT JOIN featured f ON f.kind = 'brand' AND f.target_id = b.id
+     ORDER BY b.name ASC
      LIMIT $1 OFFSET $2`,
     page,
     (row) => ({
       id: row.id,
       slug: row.slug,
       name: row.name,
-      featuredWeek: row.featured_week,
+      storeNames: row.store_names,
+      featuredFrom: row.featured_from,
+      featuredUntil: row.featured_until,
       image: row.image,
       createdAt: row.created_at.toISOString(),
     }),
   );
 }
 
+const featuredFrom = `FROM featured f
+     LEFT JOIN products p ON f.kind = 'product' AND p.id = f.target_id
+     LEFT JOIN brands b ON f.kind = 'brand' AND b.id = f.target_id
+     LEFT JOIN stores s ON f.kind = 'store' AND s.id = f.target_id
+     WHERE COALESCE(p.name, b.name, s.name) IS NOT NULL`;
+
 export function listFeatured(page: number) {
   return paged(
-    "SELECT count(*)::text AS count FROM brands WHERE featured_week IS NOT NULL",
-    `SELECT id, slug, name, featured_week, image, created_at
-     FROM brands
-     WHERE featured_week IS NOT NULL
-     ORDER BY featured_week DESC, name ASC
+    `SELECT count(*)::text AS count ${featuredFrom}`,
+    `SELECT f.id, f.kind, f.target_id,
+            COALESCE(p.name, b.name, s.name) AS name,
+            CASE f.kind
+              WHEN 'product' THEN '/products/' || p.id
+              WHEN 'brand' THEN '/brands/' || b.slug
+              ELSE '/shops/' || s.slug
+            END AS href,
+            to_char(f.featured_from, 'YYYY-MM-DD') AS featured_from,
+            to_char(f.featured_until, 'YYYY-MM-DD') AS featured_until
+     ${featuredFrom}
+     ORDER BY f.featured_from DESC, name ASC
      LIMIT $1 OFFSET $2`,
     page,
     (row) => ({
       id: row.id,
-      slug: row.slug,
+      kind: row.kind,
+      targetId: row.target_id,
       name: row.name,
-      featuredWeek: row.featured_week,
-      image: row.image,
-      createdAt: row.created_at.toISOString(),
+      href: row.href,
+      featuredFrom: row.featured_from,
+      featuredUntil: row.featured_until,
     }),
   );
+}
+
+export async function listFeaturedOptions(kind: FeatureKind, query: string) {
+  const like = `%${query.replace(/[%_]/g, "")}%`;
+  if (kind === "product") {
+    const rows = await pool.query<{ id: string; name: string; detail: string; image: string | null }>(
+      `SELECT p.id, p.name, s.name AS detail, p.image
+       FROM products p
+       JOIN stores s ON s.id = p.store_id
+       WHERE p.name ILIKE $1
+       ORDER BY p.name ASC
+       LIMIT 30`,
+      [like],
+    );
+    return { items: rows.rows };
+  }
+  if (kind === "brand") {
+    const rows = await pool.query<{ id: string; name: string; detail: string; image: string | null }>(
+      `SELECT id, name, '' AS detail, image FROM brands WHERE name ILIKE $1 ORDER BY name ASC LIMIT 30`,
+      [like],
+    );
+    return { items: rows.rows };
+  }
+  const rows = await pool.query<{ id: string; name: string; detail: string; image: string | null }>(
+    `SELECT id, name, owner_name AS detail, image FROM stores WHERE name ILIKE $1 ORDER BY name ASC LIMIT 30`,
+    [like],
+  );
+  return { items: rows.rows };
 }
 
 export function listLogs(page: number) {
@@ -260,6 +314,7 @@ export async function deleteStore(actorId: string, id: string) {
     const store = found.rows[0];
     if (!store) throw notFound("Дэлгүүр олдсонгүй");
     const owner = await client.query<{ role: string }>("SELECT role FROM users WHERE id = $1", [store.owner_user_id]);
+    await removeStoreFeatured(client, id);
     await client.query("DELETE FROM products WHERE store_id = $1", [id]);
     await client.query("DELETE FROM stores WHERE id = $1", [id]);
     if (owner.rows[0]?.role === "store_admin") {
@@ -348,6 +403,7 @@ export async function deleteUser(actorId: string, id: string) {
     if (user.role === "system_admin" && user.access === "full") await assertFullAdminRemains(client, id);
     const store = await client.query<{ id: string }>("SELECT id FROM stores WHERE owner_user_id = $1", [id]);
     if (store.rows[0]) {
+      await removeStoreFeatured(client, store.rows[0].id);
       await client.query("DELETE FROM products WHERE store_id = $1", [store.rows[0].id]);
       await client.query("DELETE FROM stores WHERE id = $1", [store.rows[0].id]);
     }
@@ -415,6 +471,7 @@ export async function deleteProduct(actorId: string, id: string) {
     const found = await client.query<{ name: string }>("SELECT name FROM products WHERE id = $1", [id]);
     const product = found.rows[0];
     if (!product) throw notFound("Бараа олдсонгүй");
+    await deleteFeaturedFor(client, "product", [id]);
     await client.query("DELETE FROM products WHERE id = $1", [id]);
     await writeLog(
       {
@@ -432,27 +489,22 @@ export async function deleteProduct(actorId: string, id: string) {
 export async function updateBrand(
   actorId: string,
   id: string,
-  input: { name: string; featuredWeek: string | null; image: string | null },
+  input: { name: string; featuredFrom: string | null; featuredUntil: string | null; image: string | null },
 ) {
   const name = input.name.trim();
   await withTx(async (client) => {
     const found = await client.query("SELECT id FROM brands WHERE id = $1", [id]);
     if (!found.rows[0]) throw notFound("Брэнд олдсонгүй");
     const slug = uniqueSlug(name, await takenSlugs(client, "brands", id));
-    await client.query("UPDATE brands SET slug = $2, name = $3, featured_week = $4, image = $5 WHERE id = $1", [
-      id,
-      slug,
-      name,
-      input.featuredWeek,
-      input.image,
-    ]);
+    await client.query("UPDATE brands SET slug = $2, name = $3, image = $4 WHERE id = $1", [id, slug, name, input.image]);
+    await saveFeaturedRange(client, "brand", id, input.featuredFrom, input.featuredUntil);
     await writeLog(
       {
         actorUserId: actorId,
         action: "brand.update",
         entityType: "brand",
         entityId: id,
-        detail: input.featuredWeek ? `${name} брэндийг заслаа · онцлох ${input.featuredWeek}` : `${name} брэндийг заслаа`,
+        detail: input.featuredFrom ? `${name} брэндийг заслаа · онцлох ${input.featuredFrom} – ${input.featuredUntil}` : `${name} брэндийг заслаа`,
       },
       client,
     );
@@ -464,6 +516,9 @@ export async function deleteBrand(actorId: string, id: string) {
     const found = await client.query<{ name: string }>("SELECT name FROM brands WHERE id = $1", [id]);
     const brand = found.rows[0];
     if (!brand) throw notFound("Брэнд олдсонгүй");
+    const products = await client.query<{ id: string }>("SELECT id FROM products WHERE brand_id = $1", [id]);
+    await deleteFeaturedFor(client, "product", products.rows.map((row) => row.id));
+    await deleteFeaturedFor(client, "brand", [id]);
     await client.query("DELETE FROM products WHERE brand_id = $1", [id]);
     await client.query("DELETE FROM brands WHERE id = $1", [id]);
     await writeLog(
@@ -479,19 +534,87 @@ export async function deleteBrand(actorId: string, id: string) {
   });
 }
 
-export async function setFeaturedWeek(actorId: string, id: string, featuredWeek: string) {
+const kindLabel: Record<FeatureKind, string> = { product: "бараа", brand: "брэнд", store: "дэлгүүр" };
+
+async function targetName(client: PoolClient, kind: FeatureKind, targetId: string) {
+  const sql =
+    kind === "product"
+      ? "SELECT name FROM products WHERE id = $1"
+      : kind === "brand"
+        ? "SELECT name FROM brands WHERE id = $1"
+        : "SELECT name FROM stores WHERE id = $1";
+  const found = await client.query<{ name: string }>(sql, [targetId]);
+  const row = found.rows[0];
+  if (!row) throw new HttpError(400, "Жагсаалтаас сонгоно уу");
+  return row.name;
+}
+
+async function removeStoreFeatured(client: PoolClient, storeId: string) {
+  const products = await client.query<{ id: string }>("SELECT id FROM products WHERE store_id = $1", [storeId]);
+  await deleteFeaturedFor(client, "product", products.rows.map((row) => row.id));
+  await deleteFeaturedFor(client, "store", [storeId]);
+}
+
+export async function createFeatured(
+  actorId: string,
+  input: { kind: FeatureKind; targetId: string; featuredFrom: string; featuredUntil: string },
+) {
   await withTx(async (client) => {
-    const found = await client.query<{ name: string }>("SELECT name FROM brands WHERE id = $1", [id]);
-    const brand = found.rows[0];
-    if (!brand) throw notFound("Брэнд олдсонгүй");
-    await client.query("UPDATE brands SET featured_week = $2 WHERE id = $1", [id, featuredWeek]);
+    const name = await targetName(client, input.kind, input.targetId);
+    const existing = await client.query<{ id: string }>(
+      "SELECT id FROM featured WHERE kind = $1 AND target_id = $2",
+      [input.kind, input.targetId],
+    );
+    if (existing.rows[0]) {
+      await client.query("UPDATE featured SET featured_from = $2, featured_until = $3 WHERE id = $1", [
+        existing.rows[0].id,
+        input.featuredFrom,
+        input.featuredUntil,
+      ]);
+    } else {
+      await client.query(
+        "INSERT INTO featured (id, kind, target_id, featured_from, featured_until) VALUES ($1, $2, $3, $4, $5)",
+        [crypto.randomUUID(), input.kind, input.targetId, input.featuredFrom, input.featuredUntil],
+      );
+    }
     await writeLog(
       {
         actorUserId: actorId,
-        action: "brand.feature",
-        entityType: "brand",
-        entityId: id,
-        detail: `${brand.name} брэндийг ${featuredWeek} долоо хоногт онцлов`,
+        action: "featured.save",
+        entityType: input.kind,
+        entityId: input.targetId,
+        detail: `${name} ${kindLabel[input.kind]} ${input.featuredFrom} – ${input.featuredUntil} хугацаанд онцлов`,
+      },
+      client,
+    );
+  });
+}
+
+export async function updateFeatured(
+  actorId: string,
+  id: string,
+  input: { kind: FeatureKind; targetId: string; featuredFrom: string; featuredUntil: string },
+) {
+  await withTx(async (client) => {
+    const found = await client.query("SELECT id FROM featured WHERE id = $1", [id]);
+    if (!found.rows[0]) throw notFound("Онцлох мөр олдсонгүй");
+    const name = await targetName(client, input.kind, input.targetId);
+    const clash = await client.query<{ id: string }>(
+      "SELECT id FROM featured WHERE kind = $1 AND target_id = $2 AND id <> $3",
+      [input.kind, input.targetId, id],
+    );
+    if (clash.rows[0]) throw new HttpError(400, "Энэ зүйл аль хэдийн онцлогдсон");
+    await client.query(
+      "UPDATE featured SET kind = $2, target_id = $3, featured_from = $4, featured_until = $5 WHERE id = $1",
+      [id, input.kind, input.targetId, input.featuredFrom, input.featuredUntil],
+    );
+    await writeLog(
+      {
+        actorUserId: actorId,
+        action: "featured.save",
+        entityType: input.kind,
+        entityId: input.targetId,
+        detail: `${name} ${kindLabel[input.kind]} ${input.featuredFrom} – ${input.featuredUntil} хугацаанд онцлов`,
       },
       client,
     );
@@ -500,21 +623,21 @@ export async function setFeaturedWeek(actorId: string, id: string, featuredWeek:
 
 export async function clearFeatured(actorId: string, id: string) {
   await withTx(async (client) => {
-    const found = await client.query<{ name: string; featured_week: string | null }>(
-      "SELECT name, featured_week FROM brands WHERE id = $1",
+    const found = await client.query<{ kind: FeatureKind; target_id: string }>(
+      "SELECT kind, target_id FROM featured WHERE id = $1",
       [id],
     );
-    const brand = found.rows[0];
-    if (!brand) throw notFound("Брэнд олдсонгүй");
-    if (!brand.featured_week) return;
-    await client.query("UPDATE brands SET featured_week = NULL WHERE id = $1", [id]);
+    const row = found.rows[0];
+    if (!row) return;
+    const name = await targetName(client, row.kind, row.target_id);
+    await client.query("DELETE FROM featured WHERE id = $1", [id]);
     await writeLog(
       {
         actorUserId: actorId,
-        action: "brand.unfeature",
-        entityType: "brand",
-        entityId: id,
-        detail: `${brand.name} брэндийг онцлохоос хаслаа`,
+        action: "featured.clear",
+        entityType: row.kind,
+        entityId: row.target_id,
+        detail: `${name} ${kindLabel[row.kind]} онцлохоос хаслаа`,
       },
       client,
     );

@@ -100,9 +100,6 @@ export function readProduct(body: unknown) {
   const brandSlug = text(input.brandSlug);
   const newBrandName = optionalText(input.newBrandName, 80);
   if (!brandSlug && !newBrandName) throw new HttpError(400, "Брэнд сонгоно уу");
-  if (input.featureThisWeek !== undefined && typeof input.featureThisWeek !== "boolean") {
-    throw new HttpError(400, "Оруулсан мэдээлэл буруу байна");
-  }
   return {
     name: requireText(input.name, "Барааны нэрийг оруулна уу", 120),
     price: requireText(input.price, "Үнэ оруулна уу", 40),
@@ -110,7 +107,6 @@ export function readProduct(body: unknown) {
     description: optionalText(input.description, 2000),
     brandSlug,
     newBrandName,
-    featureThisWeek: input.featureThisWeek === true,
     image: readImage(input.image),
     newBrandImage: readImage(input.newBrandImage),
   };

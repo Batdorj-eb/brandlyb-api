@@ -7,13 +7,3 @@ CREATE TABLE categories (
 );
 
 CREATE INDEX categories_parent_id_idx ON categories (parent_id);
-
-INSERT INTO categories (id, name, sort_order) VALUES
-  ('cat-electronics', 'Электроник', 1),
-  ('cat-women', 'Эмэгтэй хувцас', 2),
-  ('cat-men', 'Эрэгтэй хувцас', 3),
-  ('cat-sport', 'Спорт, аялал', 4),
-  ('cat-beauty', 'Гоо сайхан', 5),
-  ('cat-home', 'Гэр ахуй', 6),
-  ('cat-toys', 'Тоглоом', 7),
-  ('cat-books', 'Ном', 8);

@@ -1,5 +1,7 @@
 import { HttpError } from "../../http/errors";
+import type { FeatureKind } from "../../lib/featured";
 import { readImage } from "../../lib/image";
+import { calendarDate } from "../../lib/week";
 
 function record(body: unknown): Record<string, unknown> {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
@@ -38,16 +40,25 @@ function readPhone(value: unknown) {
   return phone;
 }
 
-function readWeek(value: unknown, required: boolean) {
-  const week = text(value);
-  if (!week) {
-    if (required) throw new HttpError(400, "Долоо хоног оруулна уу");
-    return null;
+function readCalendarDate(value: unknown) {
+  const raw = text(value);
+  const date = calendarDate(raw);
+  if (!date) throw new HttpError(400, "Календараас өдөр сонгоно уу");
+  return date;
+}
+
+function readFeaturedRange(fromValue: unknown, untilValue: unknown, required: boolean) {
+  const fromEmpty = text(fromValue) === "";
+  const untilEmpty = text(untilValue) === "";
+  if (fromEmpty && untilEmpty) {
+    if (required) throw new HttpError(400, "Эхлэх болон дуусах өдрийг сонгоно уу");
+    return { featuredFrom: null, featuredUntil: null };
   }
-  if (!/^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$/.test(week)) {
-    throw new HttpError(400, "Долоо хоногийн хэлбэр 2026-W50 байна");
-  }
-  return week;
+  if (fromEmpty || untilEmpty) throw new HttpError(400, "Эхлэх болон дуусах өдрийг хоёуланг нь сонгоно уу");
+  const featuredFrom = readCalendarDate(fromValue);
+  const featuredUntil = readCalendarDate(untilValue);
+  if (featuredUntil < featuredFrom) throw new HttpError(400, "Дуусах өдөр эхлэх өдрөөс өмнө байж болохгүй");
+  return { featuredFrom, featuredUntil };
 }
 
 export function readStoreEdit(body: unknown) {
@@ -119,14 +130,25 @@ export function readBrandEdit(body: unknown) {
   const input = record(body);
   return {
     name: requireText(input.name, "Брэндийн нэрийг оруулна уу", 80),
-    featuredWeek: readWeek(input.featuredWeek, false),
+    ...readFeaturedRange(input.featuredFrom, input.featuredUntil, false),
     image: readImage(input.image),
   };
 }
 
-export function readFeaturedEdit(body: unknown) {
+export function readFeaturedKind(value: unknown): FeatureKind {
+  if (value === "product" || value === "brand" || value === "store") return value;
+  throw new HttpError(400, "Төрөл сонгоно уу");
+}
+
+export function readFeaturedWrite(body: unknown) {
   const input = record(body);
-  return { featuredWeek: readWeek(input.featuredWeek, true) as string };
+  const range = readFeaturedRange(input.featuredFrom, input.featuredUntil, true);
+  return {
+    kind: readFeaturedKind(input.kind),
+    targetId: requireText(input.targetId, "Жагсаалтаас сонгоно уу", 80),
+    featuredFrom: range.featuredFrom as string,
+    featuredUntil: range.featuredUntil as string,
+  };
 }
 
 export function readLogEdit(body: unknown) {
